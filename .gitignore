@@ -1,9 +1,5 @@
-# ignore config file containing private token for bot
-/config.json
-
-# ignore both vscode and vs setting files
-.vscode/*
-.vs/*
-
-#ignore node modules
-node_modules/*
+/target
+.env
+*.db
+*.db-shm
+*.db-wal

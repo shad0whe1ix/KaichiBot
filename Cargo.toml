@@ -1,0 +1,28 @@
+[package]
+name = "kaichi"
+version = "2.0.0"
+edition = "2024"
+description = "ya boi kaichi is here"
+publish = false
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+rand = "0.10"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+twilight-gateway = "0.18"
+twilight-http = "0.18"
+twilight-interactions = "0.18"
+twilight-model = "0.18"
+twilight-util = { version = "0.18", features = ["builder"] }
+
+[dev-dependencies]
+twilight-validate = "0.18"
+
+[profile.release]
+strip = true
