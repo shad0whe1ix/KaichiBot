@@ -1,28 +1,48 @@
-﻿// Load up the discord.js library
-const Discord = require('discord.js');
-
-// This is your client. Some people call it `bot`, some people call it `self`,
-// some might call it `cootchie`. Either way, when you see `client.something`, or `bot.something`,
-// this is what we're refering to. Your client.
-const bot = new Discord.Client();
-
-// Here we load the config.json file that contains our token and our prefix values.
-const config = require('./config.json');
-// config.token contains the bot's token
-// config.prefix contains the message prefix.
-
+﻿// Kaichi: a small Discord bot (discord.js v14).
 const fs = require('fs');
-const wordleScoreboard = './scoreboard.json';
+const path = require('path');
+const {
+  Client,
+  Events,
+  GatewayIntentBits,
+  Partials,
+} = require('discord.js');
 
+const config = loadConfig();
+const SCOREBOARD = path.join(__dirname, 'scoreboard.json');
+const OWNER_ID = '185596219865825290';
+const MAX_DICE = 100;
+const MAX_SIDES = 1000;
 const debug = false;
 
+// Never let echoed user text ping @everyone, roles or users.
+const NO_PINGS = {allowedMentions: {parse: []}};
+
 /**
- * Returns a random integer between min (inclusive) and max (inclusive).
- * The value is no lower than min (or the next integer greater than min
- * if min isn't an integer) and no greater than max (or the next integer
- * lower than max if max isn't an integer).
- * Using Math.round() will give you a non-uniform distribution!
- * from: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/random
+ * Reads the token and prefix from env vars (for hosting) or config.json.
+ * @return {{token: string, prefix: string}}
+ */
+function loadConfig() {
+  let file = {};
+  try {
+    file = require('./config.json');
+  } catch {
+    // no config.json: rely on environment variables
+  }
+  const token = process.env.DISCORD_TOKEN || file.token;
+  const prefix = process.env.BOT_PREFIX || file.prefix || '!';
+  if (!token) {
+    console.error('No token: set DISCORD_TOKEN or add config.json');
+    process.exit(1);
+  }
+  return {token, prefix};
+}
+
+/**
+ * Returns a random integer between min and max, both inclusive.
+ * @param {number} max
+ * @param {number} min
+ * @return {number}
  */
 function diceRoll(max, min = 1) {
   min = Math.ceil(min);
@@ -30,186 +50,175 @@ function diceRoll(max, min = 1) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-bot.on('ready', () => {
-  // This event will run if the bot starts, and logs in, successfully.
-  console.log(`Bot has started, with ${bot.users.size} users, in ${bot.channels.size} channels of ${bot.guilds.size} guilds.`);
-  // Example of changing the bot's playing game to something useful. `client.user` is what the
-  // docs refer to as the "ClientUser".
-  bot.user.setActivity('*hacker voice* im in');
+const readScores = () => {
+  try {
+    return JSON.parse(fs.readFileSync(SCOREBOARD, 'utf8'));
+  } catch {
+    return {};
+  }
+};
 
-  // // list servers bot is connected to
-  console.log("Servers: ");
-  bot.guilds.forEach((guild) => {
-    console.log(" - " + guild.name);
+const writeScores = (scores) => {
+  fs.writeFileSync(SCOREBOARD, JSON.stringify(scores, null, 2));
+};
 
-    guild.channels.forEach((channel) => {
-      console.log(`${channel.name}`);
-    });
+// Matches a shared Wordle result, e.g. "Wordle 1,234 4/6" or "Wordle 950 X/6".
+const WORDLE_RE = /^Wordle\s+[\d,]+\s+([1-6X])\/6/i;
+
+const trackScore = (message) => {
+  const match = message.content.match(WORDLE_RE);
+  if (!match) return;
+  const result = match[1].toUpperCase();
+  // 1 guess = 6 points ... 6 guesses = 1 point, a fail = 0.
+  const score = result === 'X' ? 0 : 7 - Number(result);
+  const user = message.author.username;
+  console.log(`logging score from ${user}: ${match[0]}`);
+
+  const scores = readScores();
+  scores[user] = (scores[user] || 0) + score;
+  writeScores(scores);
+};
+
+const printScore = async (message) => {
+  const entries = Object.entries(readScores())
+      .sort((a, b) => b[1] - a[1]);
+  if (entries.length === 0) {
+    await message.channel.send('No scores yet!');
+    return;
+  }
+  const lines = entries.map(([user, score]) => `${user}: ${score}`);
+  await message.channel.send({content: lines.join('\n'), ...NO_PINGS});
+};
+
+const rollDice = async (message, spec) => {
+  const match = /^(\d*)d(\d+)$/i.exec(spec || '');
+  if (!match) {
+    await message.reply(`Usage: ${config.prefix}r 2d6`);
+    return;
+  }
+  const num = match[1] === '' ? 1 : Number(match[1]);
+  const sides = Number(match[2]);
+  if (num < 1 || num > MAX_DICE || sides < 1 || sides > MAX_SIDES) {
+    await message.reply(
+        `Up to ${MAX_DICE} dice with up to ${MAX_SIDES} sides, please.`);
+    return;
+  }
+  const results = Array.from({length: num}, () => diceRoll(sides));
+  const sum = results.reduce((a, b) => a + b, 0);
+  await message.channel.send(`${results.join(' + ')} = ${sum}`);
+};
+
+const bot = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.DirectMessages,
+    // Privileged: enable "Message Content Intent" in the Developer Portal.
+    GatewayIntentBits.MessageContent,
+  ],
+  partials: [Partials.Channel], // needed to receive DMs
+});
+
+bot.once(Events.ClientReady, (client) => {
+  console.log(`Logged in as ${client.user.tag}, ` +
+    `in ${client.guilds.cache.size} guilds.`);
+  client.user.setActivity('*hacker voice* im in');
+
+  console.log('Servers:');
+  client.guilds.cache.forEach((guild) => {
+    console.log(` - ${guild.name}`);
   });
 });
 
-bot.on('guildCreate', (guild) => {
-  // This event triggers when the bot joins a guild.
-  console.log(`New guild joined: ${guild.name} (id: ${guild.id}). This guild has ${guild.memberCount} members!`);
-  bot.user.setActivity(`Serving ${bot.guilds.size} servers`);
+bot.on(Events.GuildCreate, (guild) => {
+  console.log(`New guild joined: ${guild.name} (id: ${guild.id}). ` +
+    `This guild has ${guild.memberCount} members!`);
+  bot.user.setActivity(`Serving ${bot.guilds.cache.size} servers`);
 });
 
-bot.on('guildDelete', (guild) => {
-  // this event triggers when the bot is removed from a guild.
+bot.on(Events.GuildDelete, (guild) => {
   console.log(`I have been removed from: ${guild.name} (id: ${guild.id})`);
-  bot.user.setActivity(`Serving ${bot.guilds.size} servers`);
+  bot.user.setActivity(`Serving ${bot.guilds.cache.size} servers`);
 });
 
-const sbText = (words) => {
-  console.log('CONVERTING TO SPONGEBOB TEXT: ' + words);
-  const newwords = new Array(words.length);
+// Grows each time someone mentions the bot with a message: ":3???"
+let owomentions = 0;
 
-  let count = 0;
+// "i'm hungry" -> "Hi hungry, I'm dad!". Whole word only, so "time" or
+// "swimming" don't trigger it.
+const DAD_RE = /\bi'?m\s+(.+)/i;
 
-  for (let j = 0; j < words.length; j++) {
-    let newstring = '';
-    for (let i = 0; i < words[j].length; i++) {
-      if (count % 2 === 0) {
-        newstring += words[j][i].toLowerCase();
-        count++;
-      } else if (count % 2 === 1) {
-        newstring += words[j][i].toUpperCase();
-        count++;
-      }
-    }
-    newwords[j] = newstring;
-  }
-
-  return newwords;
-};
-
-const trackScore = (msg) => {
-  const result = msg.content.split(' ')[2][0]
-  console.log(`logging score from ${msg.author.username}: ${msg.content.split('\n')[0]}`);
-  let score = 0;
-  if (!isNaN(score)) {
-    score = 7 - result;
-  }
-  user = msg.author.username
-  let scores = JSON.parse(fs.readFileSync(wordleScoreboard).toString());
-
-
-  if (!scores[user]) {
-    scores[user] = score;
-  } else {
-    scores[user] += score;
-  }
-
-  fs.writeFileSync(wordleScoreboard, JSON.stringify(scores));
-}
-
-const printScore = (msg) => {
-  let scores = JSON.parse(fs.readFileSync(wordleScoreboard).toString());
-  console.log(scores);
-  res = '';
-  for (user in scores) {
-    res += `${user}: ${scores[user]}`
-  }
-  msg.channel.send(res);
-}
-
-const clearScore = (msg) => {
-  fs.writeFileSync(wordleScoreboard, JSON.stringify({}));
-}
-
-bot.on('message', async (message) => {
-  // This event will run on every single message received, from any channel or DM.
-
+const handleMessage = async (message) => {
   // Ignore other bots and self
   if (message.author.bot) return;
 
-  let owomentions = 0;
+  if (debug) console.log(`raw message: <${message.content}>`);
 
-  // Ignore messages that doesnt start with specific prefix
-  // if (message.content.indexOf(config.prefix) !== 0) return;
-
-  // Here we separate our "command" name, and our "arguments" for the command.
-  // e.g. if we have the message "+say Is this the real life?" , we'll get the following:
-  // command = say
-  // args = ["Is", "this", "the", "real", "life?"]
-  // const args = message.content.slice(config.prefix.length).trim().split(/ +/g);
-  const args = message.content.slice(config.prefix.length).trim().split(/ +/g);
-  const command = args.shift().toLowerCase();
-
-  const key = "Wordle"
-  if (message.content.startsWith(key)) {
+  if (WORDLE_RE.test(message.content)) {
     trackScore(message);
   }
 
-  if (command === 'ping') {
-    // Calculates ping between sending a message and editing it, giving a nice round-trip latency.
-    // The second ping is an average latency between the bot and the websocket server (one-way, not round-trip)
-    const m = await message.channel.send('Ping?');
-    m.edit(`Pong! Latency is ${m.createdTimestamp - message.createdTimestamp}ms. API Latency is ${Math.round(bot.ping)}ms`);
-  }
-
-  if (command === 'say') {
-    // makes the bot say something and delete the message. As an example, it's open to anyone to use.
-    // To get the "message" itself we join the `args` back into a string with spaces:
-    const sayMessage = args.join(' ');
-    // Then we delete the command message (sneaky, right?). The catch just ignores the error with a cute smiley thing.
-    message.delete().catch((O_o) => { });
-    // And we get the bot to say the thing:
-    message.channel.send(sayMessage);
-  }
-
-  // owo message to respond to empty mention
-  if (message.isMentioned(bot.user)) {
-    if (message.content.split(' ').length == 1) {
-      message.channel.send('(ㅇㅅㅇ )?! he-hewwo?');
+  // owo message to respond to a mention
+  if (message.mentions.users.has(bot.user.id)) {
+    if (message.content.trim().split(/\s+/).length === 1) {
+      await message.channel.send('(ㅇㅅㅇ )?! he-hewwo?');
     } else {
-      let str = ':3?';
-      for (i = 0; i < owomentions; i++) {
-        str += '?';
-      }
-      message.channel.send(str);
       owomentions++;
+      await message.channel.send(':3' + '?'.repeat(Math.min(owomentions, 50)));
     }
   }
 
-  if (command === 'score') {
-    printScore(message);
+  const dad = DAD_RE.exec(message.content);
+  if (dad) {
+    await message.channel.send({
+      content: `Hi ${dad[1].slice(0, 200)}, I'm dad!`,
+      ...NO_PINGS,
+    });
   }
 
-  if (command === 'clearscore' && message.author.id == '185596219865825290') {
-    clearScore(message);
-  }
+  if (!message.content.startsWith(config.prefix)) return;
 
-  const imRegex = /(i|I)(')?(m|M)\s?/g;
-  // dad joke function
-  if (imRegex.test(message.content)) {
-    // capture whatever is after string and add to dadJoke
+  // "!say Is this the real life?" -> command "say", args ["Is", "this", ...]
+  const args = message.content.slice(config.prefix.length).trim().split(/ +/);
+  const command = args.shift().toLowerCase();
+  if (debug) console.log(`command: ${command}; args: ${args}`);
 
-    const dadJoke = 'Hi ' + message.content.substr(imRegex.lastIndex) +
-      ', I\'m dad!';
-    message.channel.send(dadJoke);
-  }
-
-  if (debug) {
-    console.log('received message: ' + command + '; ' + args);
-    console.log('raw message: <' + message + '>');
-  }
-
-  if (command === 'r') {
-    const dice = args[0].split("d");
-    const num = dice[0];
-    const sides = dice[1];
-
-    let results = [];
-    let i;
-    for (i = 0; i < parseInt(num); i++) {
-      results.push(diceRoll(sides))
+  switch (command) {
+    case 'ping': {
+      const m = await message.channel.send('Ping?');
+      await m.edit(`Pong! Latency is ` +
+        `${m.createdTimestamp - message.createdTimestamp}ms. ` +
+        `API Latency is ${Math.round(bot.ws.ping)}ms`);
+      break;
     }
-    const sum = results.reduce((a, b) => a + b, 0);
-    let output = results.join(" + ");
-    output += " = " + sum;
-    message.channel.send(output);
+    case 'say': {
+      const sayMessage = args.join(' ');
+      if (!sayMessage) return;
+      message.delete().catch(() => {});
+      await message.channel.send({content: sayMessage, ...NO_PINGS});
+      break;
+    }
+    case 'score':
+      await printScore(message);
+      break;
+    case 'clearscore':
+      if (message.author.id === OWNER_ID) {
+        writeScores({});
+        await message.react('👍');
+      }
+      break;
+    case 'r':
+      await rollDice(message, args[0]);
+      break;
   }
+};
+
+bot.on(Events.MessageCreate, (message) => {
+  handleMessage(message).catch((err) => {
+    console.error('Error handling message:', err);
+  });
 });
+
+bot.on(Events.Error, (err) => console.error('Client error:', err));
 
 bot.login(config.token);
